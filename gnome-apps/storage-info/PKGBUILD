@@ -1,0 +1,34 @@
+# Storage: what fills the disks, by category (apps, games, images, videos,
+# audio, documents, cache, trash, system) with the folders, files, apps and
+# caches behind each, for the system and for every other drive. One window
+# for a desktop (two panes) and a phone (one). The file systems are walked by
+# worker processes of the script itself; apps come from pacman's database.
+# With polkit the workers can run as root through pkexec and also measure
+# what the files take on disk (btrfs compression).
+pkgname=storage-info
+pkgver=2.0
+pkgrel=2
+pkgdesc="Storage usage by category for every drive, with what btrfs compression saves"
+arch=(any)
+url="https://github.com/DrShadow34/cezanne-linux-port"
+license=(MIT)
+depends=(python python-gobject gtk4 'libadwaita>=1:1.7' pacman)
+optdepends=('polkit: measure the space compressed files take on disk (btrfs)')
+source=(storage-info
+        io.github.drshadow34.StorageInfo.desktop
+        io.github.drshadow34.StorageInfo.svg
+        io.github.drshadow34.storage-info.policy
+        LICENSE)
+sha256sums=('de9ba2afed3ae0d69fc30ec726f6250999a0df18030cf8f0fd70064ce0b61ae9'
+            '9fc1ab32d1a62274f752659745aa22214373352ae957b3ecccbf3246a3c44eef'
+            'f16fa285cba621c95be223452ebcee242d0fb0a0192ef0973d40883d75b63e5c'
+            '1bb502380208b8fb977fe2fe28bb2827a3b1f578e4827e7d0420af3421d83ec5'
+            '7c3f0ff7a3b1323ccd7756c22a941aa84f765a55cc234ed471b1514dc49eb921')
+
+package() {
+  install -Dm755 storage-info "$pkgdir/usr/bin/storage-info"
+  install -Dm644 io.github.drshadow34.StorageInfo.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 io.github.drshadow34.StorageInfo.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 io.github.drshadow34.storage-info.policy -t "$pkgdir/usr/share/polkit-1/actions"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}

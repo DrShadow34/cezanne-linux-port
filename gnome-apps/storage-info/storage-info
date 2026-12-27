@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Storage for the cezanne: what fills the phone, as Android's storage page
-shows it. One bar for the used space and a list of categories:
+"""Storage: what fills the disks, as a phone's storage page shows it, for
+every storage device of the machine. One bar for the used space and a list
+of categories.
+
+The system (the root file system and what is mounted into it: /home, /boot):
   Apps        installed apps (packages with an app in the app grid; their
               size from pacman's database), their data in the hidden folders
               of the home directory (~/.config/<app>, ~/.local/share/<app>,
@@ -14,27 +17,32 @@ shows it. One bar for the used space and a list of categories:
               download caches, /var/cache, /var/tmp
   Trash       the trash
   System      everything else: the system's packages, /etc, /var, /boot
+Every other file system (a second disk, a USB drive) is a volume of its own
+with its own tab: Games (Steam libraries on it), the four file types, Steam's
+caches, its trash, and its top folders.
 Each category opens a page: folders and the largest files, apps with their
 data and cache (cache can be cleared), games, cache folders (clearable),
 the trash (emptied), the system's largest packages.
 
-The whole root file system is walked by worker processes of this script
-(--scan-worker; Python threads would serialise on the interpreter lock):
-the tree is cut into units at known large folders and handed out to the
-first worker that is free, each sends back its totals. Sizes are the
-allocated sizes of the files before btrfs compression (what du reports), so
-they add up to more than the used space the bar shows. Folders this user
-cannot read (other users, /root) are left out.
+A volume is walked by worker processes of this script (--scan-worker; Python
+threads would serialise on the interpreter lock): the tree is cut into units
+at known large folders (and at those the last scan found large) and handed
+out to the first worker that is free, each sends back its totals. Sizes are
+the allocated sizes of the files before btrfs compression (what du reports),
+so they can add up to more than the used space the bar shows. Folders this
+user cannot read (other users, /root) are left out, and so are snapper's
+and Timeshift's snapshots.
 
 What the files take on disk needs root: only root may search btrfs' trees
-for a file's extent items (compressed size, type), as compsize does. When
-polkit lets the active session run the installed script as root
-(org.cezanne.storage.policy: pkexec ... --root-worker, no password), the
-workers run that way and also total the extents per category and folder
-(one tree search per file, against its folder's descriptor), and every
-page shows the size on disk and its share. The root workers take the home
-folder from pkexec's caller, never from the arguments, and only send back
-totals and the caller's own largest files.
+for a file's extent items (compressed size, type), as compsize does. The
+installed script's polkit action (pkexec ... --root-worker) runs the workers
+as root, and they also total the extents per category and folder (one tree
+search per file, against its folder's descriptor); every page then shows the
+size on disk and its share. Where polkit allows the action without asking
+(a rule, a phone's policy) that happens by itself, otherwise the user asks
+for it and authenticates. The root workers take the home folder from
+pkexec's caller, never from the arguments, and only send back totals and the
+largest files of folders the caller can list.
 """
 import collections
 import fcntl
@@ -42,6 +50,7 @@ import heapq
 import json
 import os
 import pwd
+import re
 import shutil
 import stat
 import struct
@@ -49,14 +58,17 @@ import subprocess
 import sys
 import threading
 
-APP_ID = 'org.cezanne.Storage'
-VERSION = '1.1'
-ROOT_EXEC = '/usr/bin/cezanne-storage'		# the path org.cezanne.storage.policy names
-POLICY = '/usr/share/polkit-1/actions/org.cezanne.storage.policy'
+APP_ID = 'io.github.drshadow34.StorageInfo'
+VERSION = '2.0'
+ROOT_EXEC = '/usr/bin/storage-info'		# the path the polkit action names
+ACTION = 'io.github.drshadow34.storage-info.scan'
+POLICY = '/usr/share/polkit-1/actions/io.github.drshadow34.storage-info.policy'
 HOME = os.path.expanduser('~')
+UID = os.getuid()
 WEIGHTS_FILE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(HOME, '.cache'),
-                            'cezanne-storage', 'units.json')
+                            'storage-info', 'units.json')
 TOP_FILES = 50
+SPLIT_ENTRIES = 150_000		# a unit the last scan found larger is cut at its subfolders
 
 # category id, name, icon, colour
 CATEGORIES = [
@@ -71,6 +83,7 @@ CATEGORIES = [
     ('system', 'System', 'computer-symbolic', '#77767b'),
 ]
 TYPED = ('images', 'video', 'audio', 'documents')
+DRIVE_CATEGORIES = ('games', *TYPED, 'cache', 'trash')	# of a volume that is not the system's
 
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'avif', 'jxl', 'bmp', 'tif', 'tiff', 'dng',
              'cr2', 'cr3', 'nef', 'arw', 'orf', 'rw2', 'raf', 'svg', 'ico', 'xcf', 'psd', 'kra', 'ppm',
@@ -107,11 +120,14 @@ def cache_owner(folder):
     if parts[0] == '.var' and len(parts) > 2:
         return parts[2]
     return app_folder(parts)[0]
+
+
 VIRTUAL_FS = {'proc', 'sysfs', 'devtmpfs', 'devpts', 'tmpfs', 'cgroup', 'cgroup2', 'securityfs', 'debugfs',
               'tracefs', 'pstore', 'bpf', 'configfs', 'fusectl', 'mqueue', 'hugetlbfs', 'efivarfs',
-              'binfmt_misc', 'autofs', 'ramfs', 'fuse.portal', 'fuse.gvfsd-fuse', 'nsfs', 'overlay',
-              'squashfs', 'iso9660', 'nfs', 'cifs'}
-
+              'binfmt_misc', 'autofs', 'ramfs', 'nsfs', 'overlay', 'squashfs', 'erofs', 'iso9660', 'udf',
+              'nfs', 'nfs4', 'cifs', 'smb3', '9p', 'virtiofs', 'ceph', 'rpc_pipefs', 'selinuxfs'}
+# what is mounted here (or holds the home folder) belongs to the system
+SYSTEM_DIRS = ('/home', '/boot', '/efi', '/usr', '/var', '/opt', '/srv', '/etc', '/root', '/nix')
 
 # data folders named after something else than the app's package or binary
 ALIASES = {'mozilla': 'firefox', 'thunderbird': 'thunderbird', 'steam': 'steam', 'pki': 'nss'}
@@ -122,22 +138,141 @@ def norm(name):
     return ''.join(c for c in name.lower() if c.isalnum())
 
 
-def skipped_mounts():
-    """mount points under / that are not the root's file system (virtual file
-    systems, other disks); btrfs subvolumes of the root's device are walked"""
-    mounts = []
-    try:
-        with open('/proc/self/mountinfo') as f:
-            for line in f:
-                pre, post = line.split(' - ', 1)
-                fields = pre.split()
-                fstype, source = post.split()[:2]
-                mounts.append((fields[4].replace('\\040', ' '), fstype, source))
-    except OSError:
-        return set()
-    root = next((m for m in mounts if m[0] == '/'), None)
-    return {p for p, fstype, source in mounts
-            if p != '/' and (fstype in VIRTUAL_FS or root is None or source != root[2])}
+def under(path, parent):
+    """path is parent or lies below it"""
+    return path == parent or path.startswith(parent.rstrip('/') + '/')
+
+
+Mount = collections.namedtuple('Mount', 'point fstype source fsroot options')
+
+
+def read_mounts(text=None):
+    """the mounts of /proc/self/mountinfo; of several on one mount point the
+    last, which is the one seen"""
+    if text is None:
+        try:
+            with open('/proc/self/mountinfo') as f:
+                text = f.read()
+        except OSError:
+            return []
+
+    def plain(s):		# \040 for a space
+        return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
+    mounts = {}
+    for line in text.splitlines():
+        pre, sep, post = line.partition(' - ')
+        f, p = pre.split(), post.split()
+        if not sep or len(f) < 6 or len(p) < 2:
+            continue
+        point = plain(f[4])
+        mounts.pop(point, None)
+        mounts[point] = Mount(point, p[0], plain(p[1]), plain(f[3]),
+                              f[5].split(',') + (p[2].split(',') if len(p) > 2 else []))
+    return list(mounts.values())
+
+
+class Volume:
+    """a file system with the mounts it is walked from; 'system': the root
+    file system with those mounted into the system's folders"""
+
+    def __init__(self, vid, mount):
+        self.id = vid
+        self.mounts = [mount]
+
+    @property
+    def system(self):
+        return self.id == 'system'
+
+    @property
+    def root(self):
+        return self.mounts[0].point
+
+    @property
+    def btrfs(self):
+        return any(m.fstype == 'btrfs' for m in self.mounts)
+
+    @property
+    def compression(self):
+        """the compress= mount option of its btrfs, or ''"""
+        for m in self.mounts:
+            if m.fstype == 'btrfs':
+                return next((o.split('=', 1)[1] for o in m.options if o.startswith('compress')), '')
+        return ''
+
+    def usage(self):
+        """(size, used, free for this user) over its file systems"""
+        total = used = free = 0
+        seen = set()
+        for m in self.mounts:
+            if m.source in seen:
+                continue
+            seen.add(m.source)
+            try:
+                st = os.statvfs(m.point)
+            except OSError:
+                continue
+            total += st.f_blocks * st.f_frsize
+            used += (st.f_blocks - st.f_bfree) * st.f_frsize
+            free += st.f_bavail * st.f_frsize
+        return total, used, free
+
+
+def layout(mounts=None):
+    """the volumes (the system's first) and, per mount point, the id of the
+    volume it is walked with (None: not walked: virtual and network file
+    systems, and a second view of files already walked, as a bind mount or
+    the top of a btrfs whose subvolumes are mounted)"""
+    mounts = read_mounts() if mounts is None else mounts
+    if not any(m.point == '/' for m in mounts):
+        mounts = [Mount('/', '', 'rootfs', '/', []), *mounts]
+
+    def system(m):
+        return (m.point == '/' or any(under(m.point, d) for d in SYSTEM_DIRS)
+                or under(m.point, HOME) or under(HOME, m.point))
+    owner, vols, kept, system_sources = {}, {}, [], set()
+    for m in sorted(mounts, key=lambda m: (m.point != '/', not system(m), len(m.fsroot), m.point)):
+        vid = None
+        if m.point != '/' and (m.fstype in VIRTUAL_FS or m.fstype.startswith('fuse.')):
+            pass
+        elif any(k.source == m.source and (under(m.fsroot, k.fsroot) or under(k.fsroot, m.fsroot))
+                 for k in kept):
+            pass
+        elif system(m) or m.source in system_sources:
+            vid = 'system'
+            system_sources.add(m.source)
+        else:
+            vid = m.source
+        owner[m.point] = vid
+        if vid:
+            kept.append(m)
+            if vid in vols:
+                vols[vid].mounts.append(m)
+            else:
+                vols[vid] = Volume(vid, m)
+    return list(vols.values()), owner
+
+
+def mount_of(path, owner):
+    """the mount point a path lies on"""
+    return max((p for p in owner if under(path, p)), key=len, default='/')
+
+
+def scan_roots(vol, owner):
+    """the mount points to walk a volume from: those not reached from
+    another of its mounts"""
+    roots = []
+    for m in vol.mounts:
+        above = [p for p in owner if p != m.point and under(m.point, p)]
+        if not above or owner[max(above, key=len)] != vol.id:
+            roots.append(m.point)
+    return roots
+
+
+DRIVES = []	# the mount points of the volumes that are not the system's, the longest first
+
+
+def set_layout(owner):
+    DRIVES[:] = sorted((p for p, v in owner.items() if v not in (None, 'system')), key=len, reverse=True)
 
 
 def app_folder(parts):
@@ -153,9 +288,44 @@ def app_folder(parts):
     return top[1:], os.path.join(HOME, top)
 
 
+def steam_context(base, s, cache_group=None):
+    """(category, group) inside a Steam library: base the folder that holds
+    steamapps, s the path's parts below it; None: neither a game nor cache.
+    A game's group is its folder (.../steamapps/common/<game>) or its Proton
+    prefix (.../steamapps/compatdata/<app id>)."""
+    if len(s) >= 3 and s[0] == 'steamapps' and s[1] in ('common', 'compatdata'):
+        return 'games', os.path.join(base, *s[:3])
+    if s[:2] in (['steamapps', 'shadercache'], ['steamapps', 'downloading'], ['steamapps', 'temp']):
+        return 'cache', cache_group or os.path.join(base, *s[:2])
+    if s[:1] in (['appcache'], ['depotcache'], ['logs']) and cache_group:
+        return 'cache', cache_group
+    return None
+
+
+def drive_context(path, mount):
+    """dir_context of a folder on a volume that is not the system's: its
+    files by their extension, grouped by the volume's top folders; Steam
+    libraries; the trash of this user"""
+    rel = path[len(mount):].strip('/')
+    parts = rel.split('/') if rel else []
+    if not parts:
+        return 'typed', mount
+    if parts[0] == f'.Trash-{UID}' or parts[:2] == ['.Trash', str(UID)]:
+        return 'trash', 'Trash'
+    if 'steamapps' in parts:
+        i = parts.index('steamapps')
+        found = steam_context(os.path.join(mount, *parts[:i]), parts[i:])
+        if found:
+            return found
+    return 'typed', os.path.join(mount, parts[0])
+
+
 def dir_context(path):
     """(category, group) of what lies in a folder; category 'typed': each
-    file by its extension (the folders of the home directory)"""
+    file by its extension (the folders of the home directory, other drives)"""
+    for mount in DRIVES:
+        if under(path, mount):
+            return drive_context(path, mount)
     if path == HOME or path.startswith(HOME + '/'):
         rel = path[len(HOME) + 1:]
         parts = rel.split('/') if rel else []
@@ -169,13 +339,7 @@ def dir_context(path):
         if parts[:3] == ['.local', 'share', 'Trash']:
             return 'trash', 'Trash'
         if parts[:3] == ['.local', 'share', 'Steam']:
-            s = parts[3:]
-            if len(s) >= 3 and s[0] == 'steamapps' and s[1] in ('common', 'compatdata'):
-                return 'games', s[1] + '/' + s[2]
-            if s[:2] in (['steamapps', 'shadercache'], ['steamapps', 'downloading'], ['steamapps', 'temp']) \
-                    or s[:1] in (['appcache'], ['depotcache'], ['logs']):
-                return 'cache', 'Steam'
-            return 'apps', 'data:steam'
+            return steam_context(os.path.join(HOME, *parts[:3]), parts[3:], 'Steam') or ('apps', 'data:steam')
         if top == '.var' and len(parts) >= 3 and parts[1] == 'app':
             if len(parts) >= 4 and parts[3] == 'cache':
                 return 'cache', os.path.join(HOME, *parts[:4])
@@ -259,6 +423,7 @@ class Totals:
         self.top = collections.defaultdict(list)
         self.entries = 0
         self.unreadable = []
+        self.snapshots = []
         self.disk = collections.defaultdict(collections.Counter)
         self.logical = collections.defaultdict(collections.Counter)
         self.algo = collections.defaultdict(lambda: [0, 0])
@@ -284,20 +449,53 @@ class Totals:
 
     def json(self):
         return {'cats': self.cats, 'groups': self.groups, 'top': self.top, 'entries': self.entries,
-                'unreadable': self.unreadable[:20], 'disk': self.disk, 'logical': self.logical,
+                'unreadable': self.unreadable[:20], 'snapshots': self.snapshots, 'disk': self.disk, 'logical': self.logical,
                 'algo': self.algo}
+
+
+def snapshots(path, name, ino):
+    """a folder of snapshots: snapper's .snapshots subvolume, Timeshift's
+    folder at the top of a btrfs. Their files share their data with the
+    live ones, so they are not walked."""
+    return (name == '.snapshots' and ino == 256) or path == '/timeshift-btrfs'
+
+
+GROUPS = set()	# of the caller, in a root worker
+
+
+def caller_lists(st):
+    """may pkexec's caller list the folder with this stat? (by its mode)"""
+    if st.st_uid == UID:
+        bits = st.st_mode >> 6
+    elif st.st_gid in GROUPS:
+        bits = st.st_mode >> 3
+    else:
+        bits = st.st_mode
+    return bits & 5 == 5
 
 
 def walk(root, recursive, skip, extents=False):
     """the totals of a folder's entries (and everything below it when
     recursive), in inode order: btrfs keeps inodes by number, so the
     metadata reads run nearly sequentially; extents: also what the files
-    take on disk (root only)"""
+    take on disk (root only; then the largest files are only those in
+    folders the caller can list himself)"""
     t = Totals()
     seen = set()
-    stack = [root]
+    visible = True
+    if extents:
+        try:
+            p = root
+            while visible:
+                visible = caller_lists(os.stat(p))
+                if p == '/':
+                    break
+                p = os.path.dirname(p)
+        except OSError:
+            visible = False
+    stack = [(root, visible)]
     while stack:
-        d = stack.pop()
+        d, visible = stack.pop()
         try:
             with os.scandir(d) as it:
                 ents = sorted(it, key=lambda e: e.inode())
@@ -312,14 +510,15 @@ def walk(root, recursive, skip, extents=False):
             except OSError:
                 pass
         try:
-            stack.extend(reversed(_walk_dir(t, d, ents, cat, group, dfd, seen, skip, recursive)))
+            stack.extend(reversed(_walk_dir(t, d, ents, cat, group, dfd, seen, skip, recursive,
+                                            visible, extents)))
         finally:
             if dfd >= 0:
                 os.close(dfd)
     return t
 
 
-def _walk_dir(t, d, ents, cat, group, dfd, seen, skip, recursive):
+def _walk_dir(t, d, ents, cat, group, dfd, seen, skip, recursive, visible, extents):
     """one folder's entries into t; its subfolders to walk"""
     subdirs = []
     for e in ents:
@@ -337,17 +536,21 @@ def _walk_dir(t, d, ents, cat, group, dfd, seen, skip, recursive):
         if isdir:
             if e.path in skip:
                 continue
+            if snapshots(e.path, e.name, st.st_ino):
+                t.snapshots.append(e.path)
+                continue
             c, g = dir_context(e.path)
             t.add(c if c != 'typed' else 'documents', g, size)
             if recursive:
-                subdirs.append(e.path)
+                subdirs.append((e.path, visible and (not extents or caller_lists(st))))
             continue
         if cat == 'typed':
             if e.name.startswith('.') and d == HOME:
                 c, g = 'apps', 'data:dotfiles'	# ~/.bashrc and the like
             else:
                 c, g = EXT_CATEGORY.get(e.name.rpartition('.')[2].lower(), 'documents'), group
-                t.file(c, size, e.path)
+                if visible:
+                    t.file(c, size, e.path)
         else:
             c, g = cat, group
         t.add(c, g, size)
@@ -360,15 +563,19 @@ def scan_worker(root):
     """--scan-worker / --root-worker: units ('tree:PATH' or 'files:PATH') on
     stdin, one JSON line of totals per unit on stdout. As root (through
     pkexec), with the extents, for the home folder of pkexec's caller."""
-    global HOME
+    global HOME, UID
     if root:
         if os.geteuid() != 0 or 'PKEXEC_UID' not in os.environ:
             sys.exit('--root-worker runs through pkexec')
-        HOME = pwd.getpwuid(int(os.environ['PKEXEC_UID'])).pw_dir
-    skip = skipped_mounts()
+        user = pwd.getpwuid(int(os.environ['PKEXEC_UID']))
+        HOME, UID = user.pw_dir, user.pw_uid
+        GROUPS.update(os.getgrouplist(user.pw_name, user.pw_gid))
+    owner = layout()[1]
+    set_layout(owner)
     for line in sys.stdin:
         kind, _, path = line.rstrip('\n').partition(':')
-        t = walk(path, kind == 'tree', skip, extents=root)
+        vid = owner.get(mount_of(path, owner))
+        t = walk(path, kind == 'tree', {p for p, v in owner.items() if v != vid}, extents=root)
         out = t.json()
         out['unit'] = line.rstrip('\n')
         sys.stdout.write(json.dumps(out) + '\n')
@@ -384,7 +591,7 @@ import gi  # noqa: E402
 gi.require_version('Gtk', '4.0')
 gi.require_version('Gdk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 CSS = '\n'.join(f'''
 .cat-{cid} progressbar > trough > progress {{ background-color: {color}; }}
@@ -414,52 +621,134 @@ def on_disk(disk, logical):
     return f'{human(disk)} on disk · {disk / logical * 100:.0f} %' if logical else None
 
 
-def root_compression():
-    """the root file system's compress= mount option, or ''"""
+def volume_name(vol):
+    """what a volume is called: the system's 'System', another by its file
+    system's label, its disk's model, or the folder it is mounted on"""
+    if vol.system:
+        return 'System'
+    source = os.path.realpath(vol.mounts[0].source)
     try:
-        with open('/proc/self/mountinfo') as f:
-            for line in f:
-                pre, post = line.split(' - ', 1)
-                if pre.split()[4] == '/':
-                    opts = post.split()[2].split(',')
-                    return next((o.split('=', 1)[1] for o in opts if o.startswith('compress')), '')
-    except (OSError, IndexError):
+        for label in os.listdir('/dev/disk/by-label'):
+            if os.path.realpath(os.path.join('/dev/disk/by-label', label)) == source:
+                return re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), label)
+    except OSError:
         pass
-    return ''
+    try:	# /sys/class/block/<partition> -> .../<disk>/<partition>
+        disk = os.path.dirname(os.path.realpath(os.path.join('/sys/class/block', os.path.basename(source))))
+        with open(os.path.join(disk, 'device', 'model')) as f:
+            model = f.read().strip()
+        if model:
+            return model
+    except OSError:
+        pass
+    return os.path.basename(vol.root) or vol.root
 
 
-def plan_units(skip):
-    units = []
+def plan_units(roots, skip, weights):
+    """the units of a scan from its roots, and the folders cut into several
+    beyond the fixed ones (those whose tree the last scan found large)"""
+    units, cuts = [], []
 
     def plan(d):
         units.append('files:' + d)
+        subs = []
         try:
             with os.scandir(d) as it:
-                subs = [e.path for e in it if e.is_dir(follow_symlinks=False)]
+                for e in it:
+                    if e.is_dir(follow_symlinks=False) and e.path not in skip \
+                            and not snapshots(e.path, e.name, e.stat(follow_symlinks=False).st_ino):
+                        subs.append(e.path)
         except OSError:
             return
         for p in subs:
-            if p in skip:
-                continue
             if p in SPLIT:
+                plan(p)
+            elif 'cut:' + p in weights or weights.get('tree:' + p, 0) > SPLIT_ENTRIES:
+                cuts.append(p)
                 plan(p)
             else:
                 units.append('tree:' + p)
-    plan('/')
-    return units
+    for r in roots:
+        plan(r)
+    return units, cuts
+
+
+def root_possible():
+    """can the workers run as root at all? Only the installed script with
+    its polkit action"""
+    return (os.path.realpath(__file__) == ROOT_EXEC and os.path.exists(POLICY)
+            and bool(shutil.which('pkexec')))
+
+
+def _run(argv, done):
+    """run a silent command; done(it succeeded)"""
+    try:
+        p = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE
+                               | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        done(False)
+        return
+    p.get_stdin_pipe().close(None)
+
+    def finished(p, res):
+        try:
+            done(p.wait_check_finish(res))
+        except GLib.Error:
+            done(False)
+    p.wait_check_async(None, finished)
+
+
+def root_allowed(done):
+    """done(may the workers run as root without asking the user?): what
+    polkit answers for this process, the one pkexec will be started from"""
+    if not root_possible() or not shutil.which('pkcheck'):
+        done(False)
+        return
+    try:
+        with open('/proc/self/stat') as f:
+            start = f.read().rpartition(')')[2].split()[19]
+    except (OSError, IndexError):
+        done(False)
+        return
+    _run(['pkcheck', '--action-id', ACTION, '--process', f'{os.getpid()},{start},{os.getuid()}'], done)
+
+
+def root_ask(done):
+    """done(may the workers run as root?), after polkit asked the user if
+    it has to: an empty worker through pkexec. Without ok, why: 'dismissed'
+    by the user, or 'refused' (not authorised, or no authentication agent
+    runs in the session to ask for the password)"""
+    try:
+        p = Gio.Subprocess.new(['pkexec', ROOT_EXEC, '--root-worker'], Gio.SubprocessFlags.STDIN_PIPE
+                               | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        done(False, 'refused')
+        return
+    p.get_stdin_pipe().close(None)
+
+    def finished(p, res):
+        try:
+            p.wait_finish(res)
+            status = p.get_exit_status() if p.get_if_exited() else 127
+        except GLib.Error:
+            status = 127
+        done(status == 0, 'dismissed' if status == 126 else 'refused')	# pkexec's exit codes
+    p.wait_async(None, finished)
 
 
 class Scan(GObject.Object):
-    """the workers and the totals they send"""
+    """the workers walking one volume and the totals they send"""
     __gsignals__ = {
         'update': (GObject.SignalFlags.RUN_FIRST, None, ()),
         'done': (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self):
+    def __init__(self, vol):
         super().__init__()
+        self.vol = vol
         self.running = False
-        self.root = None	# workers as root (sizes on disk); None: not known yet
+        self.finished = False	# a scan ran to its end
+        self.root = False	# the workers ran as root (sizes on disk)
         self._reset()
         self.total_units = self.done_units = 0
 
@@ -468,57 +757,36 @@ class Scan(GObject.Object):
         self.groups = collections.defaultdict(collections.Counter)
         self.top = collections.defaultdict(list)
         self.unreadable = []
+        self.snapshots = []
         self.entries = 0
         self.disk = collections.defaultdict(collections.Counter)
         self.logical = collections.defaultdict(collections.Counter)
         self.algo = collections.defaultdict(lambda: [0, 0])
 
-    def probe_root(self, done):
-        """may the workers run as root? Only the installed script with its
-        policy (else pkexec would ask for the administrator's password):
-        an empty worker through pkexec, done() once known"""
-        if os.path.realpath(__file__) != ROOT_EXEC or not os.path.exists(POLICY):
-            self.root = False
-            done()
-            return
-        try:
-            p = Gio.Subprocess.new(['pkexec', ROOT_EXEC, '--root-worker'],
-                                   Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE
-                                   | Gio.SubprocessFlags.STDERR_SILENCE)
-        except GLib.Error:
-            self.root = False
-            done()
-            return
-        p.get_stdin_pipe().close(None)
-
-        def finished(p, res):
-            try:
-                self.root = p.wait_check_finish(res)
-            except GLib.Error:
-                self.root = False	# not the active session, no polkit
-            done()
-        p.wait_check_async(None, finished)
-
-    def start(self):
+    def start(self, vol, owner, root):
+        """walk the volume (as the mounts are now); root: by root workers"""
+        self.vol = vol
         self._reset()
         self.running = True
+        self.root = root
         try:
             with open(WEIGHTS_FILE) as f:
                 self.weights = json.load(f)
         except (OSError, ValueError):
             self.weights = {}
-        self.new_weights = {}
-        units = plan_units(skipped_mounts())
+        skip = {p for p, v in owner.items() if v != vol.id}
+        units, cuts = plan_units(scan_roots(vol, owner), skip, self.weights)
+        self.new_weights = {'cut:' + p: 1 for p in cuts}
         # the biggest units first (last scan's entry counts), so none is left for the end
         units.sort(key=lambda u: -self.weights.get(u, 1000 if u.startswith('tree:') else 0))
         self.queue = collections.deque(units)
         self.total_units = len(units)
         self.done_units = 0
         self.workers = []
-        argv = (['pkexec', ROOT_EXEC, '--root-worker'] if self.root
+        argv = (['pkexec', ROOT_EXEC, '--root-worker'] if root
                 else [sys.executable, os.path.abspath(__file__), '--scan-worker'])
         # the root workers spend their time in Python (a tree search per file): every core
-        for _ in range((os.cpu_count() or 4) if self.root else min(6, os.cpu_count() or 4)):
+        for _ in range((os.cpu_count() or 4) if root else min(6, os.cpu_count() or 4)):
             p = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
             w = (p, Gio.DataInputStream.new(p.get_stdout_pipe()))
             self.workers.append(w)
@@ -568,6 +836,7 @@ class Scan(GObject.Object):
             a[0] += d
             a[1] += l
         self.unreadable += r['unreadable']
+        self.snapshots += r.get('snapshots', [])
         self.entries += r['entries']
         self.new_weights[r['unit']] = r['entries']
         self.done_units += 1
@@ -576,10 +845,17 @@ class Scan(GObject.Object):
 
     def _finished(self):
         self.running = False
-        try:
+        self.finished = True
+        try:	# the other volumes' units stay as they are
+            try:
+                with open(WEIGHTS_FILE) as f:
+                    weights = json.load(f)
+            except (OSError, ValueError):
+                weights = {}
+            weights.update(self.new_weights)
             os.makedirs(os.path.dirname(WEIGHTS_FILE), exist_ok=True)
             with open(WEIGHTS_FILE, 'w') as f:
-                json.dump(self.new_weights, f)
+                json.dump(weights, f)
         except OSError:
             pass
         self.emit('done')
@@ -630,7 +906,10 @@ class Packages:
         self.sizes = sizes
         for pkg, files in owners.items():
             for path in files:
-                app = Gio.DesktopAppInfo.new_from_filename(path)
+                try:
+                    app = Gio.DesktopAppInfo.new_from_filename(path)
+                except TypeError:	# not a valid desktop file
+                    continue
                 if app and app.should_show():
                     self.apps[pkg] = app
                     break
@@ -651,18 +930,19 @@ class AppEntry:
         return self.code + self.data
 
 
-def steam_games():
-    """installdir -> name, appid -> installdir from Steam's app manifests"""
+
+def steam_names(steamapps):
+    """installdir -> name, appid -> installdir from the app manifests of a
+    Steam library (its steamapps folder)"""
     names, dirs = {}, {}
-    apps = os.path.join(HOME, '.local', 'share', 'Steam', 'steamapps')
     try:
-        manifests = [f for f in os.listdir(apps) if f.startswith('appmanifest_') and f.endswith('.acf')]
+        manifests = [f for f in os.listdir(steamapps) if f.startswith('appmanifest_') and f.endswith('.acf')]
     except OSError:
         return names, dirs
     for m in manifests:
         fields = {}
         try:
-            with open(os.path.join(apps, m), errors='replace') as f:
+            with open(os.path.join(steamapps, m), errors='replace') as f:
                 for l in f:
                     parts = l.strip().split('"')
                     if len(parts) >= 4:
@@ -677,7 +957,7 @@ def steam_games():
 
 
 class Model:
-    """the categories as the pages show them, from the scan and the
+    """the categories as the pages show them, from a volume's scan and the
     package database"""
 
     def __init__(self, scan, packages):
@@ -690,6 +970,11 @@ class Model:
     def compute(self):
         scan, pk = self.scan, self.packages
         cats = dict(scan.cats)
+        disk = {c: sum(g.values()) for c, g in scan.disk.items()}
+        logical = {c: sum(g.values()) for c, g in scan.logical.items()}
+        if not scan.vol.system:		# another drive: as it was walked
+            self.apps, self.cats, self.disk, self.logical = [], cats, disk, logical
+            return cats
         # apps: the packages with an app, their data folders, /opt, Flatpak
         apps = {}
         keys = {}
@@ -728,8 +1013,6 @@ class Model:
         self.cats = cats
         # on disk: as measured per category; the app packages' part of /usr
         # (moved from System to Apps above) at System's share
-        disk = {c: sum(g.values()) for c, g in scan.disk.items()}
-        logical = {c: sum(g.values()) for c, g in scan.logical.items()}
         if logical:
             share = disk.get('system', 0) / logical['system'] if logical.get('system') else 1
             disk['apps'] = disk.get('apps', 0) + app_code * share
@@ -855,34 +1138,72 @@ def clear_folder(folder, done):
     threading.Thread(target=work, daemon=True).start()
 
 
+
+def trash_folders(vol):
+    """the folders that hold this user's trash on a volume"""
+    if vol.system:
+        tops = [os.path.join(HOME, '.local', 'share', 'Trash')]
+    else:
+        tops = [t for m in vol.mounts for t in (os.path.join(m.point, f'.Trash-{UID}'),
+                                                os.path.join(m.point, '.Trash', str(UID)))]
+    subs = [os.path.join(t, s) for t in tops for s in ('files', 'info', 'expunged')]
+    return [f for f in subs if os.path.isdir(f) and not os.path.islink(f)]
+
+
 class Storage(Adw.ApplicationWindow):
+    """Two panes side by side on a wide window: the volume's summary and
+    its categories, and the page of the chosen one. A narrow window (a
+    phone in portrait) shows one at a time."""
+
     def __init__(self, app):
-        super().__init__(application=app, title='Storage', default_width=540, default_height=1100)
-        self.scan = Scan()
+        super().__init__(application=app, title='Storage', default_width=1120, default_height=780,
+                         width_request=330, height_request=300)
         self.packages = Packages()
-        self.model = Model(self.scan, self.packages)
+        self.vols, self.owner = [], {}
+        self.vol = None
+        self.scans, self.models = {}, {}	# by volume id
+        self.can_root = root_possible()
+        self.root_ok = False		# the workers may run as root
+        self.current = None		# what the second pane shows: a category id, 'compression', 'folders'
         self.toasts = Adw.ToastOverlay()
         self.set_content(self.toasts)
-        self.nav = Adw.NavigationView()
-        self.toasts.set_child(self.nav)
+        self.split = Adw.NavigationSplitView(min_sidebar_width=330, max_sidebar_width=440,
+                                             sidebar_width_fraction=0.38)
+        self.toasts.set_child(self.split)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 720sp'))
+        narrow.add_setter(self.split, 'collapsed', True)
+        self.add_breakpoint(narrow)
 
         header = Adw.HeaderBar()
-        self.refresh = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Recalculate')
+        self.refresh = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Recalculate (Ctrl+R)')
         self.refresh.connect('clicked', lambda b: self.start())
         header.pack_start(self.refresh)
         menu = Gio.Menu()
         menu.append('About Storage', 'app.about')
+        menu.append('Quit', 'app.quit')
         header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu, primary=True,
                                        tooltip_text='Main Menu'))
+        action = Gio.SimpleAction(name='refresh')
+        action.connect('activate', lambda a, p: self.start())
+        self.add_action(action)
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=18, margin_bottom=24,
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=24,
                       margin_start=12, margin_end=12)
+        # a tab per volume, when there is more than the system's
+        self.tabs = Adw.ToggleGroup(homogeneous=True, visible=False, margin_bottom=10)
+        self.tabs_ids = []
+        self.tabs.connect('notify::active-name', self._tab)
+        box.append(self.tabs)
         self.used = Gtk.Label(xalign=0)
         self.used.add_css_class('used-size')
-        self.of = Gtk.Label(xalign=0)
+        self.of = Gtk.Label(xalign=0, ellipsize=3)
         self.of.add_css_class('dim-label')
+        self.where = Gtk.Label(xalign=0, ellipsize=2, visible=False, selectable=True)
+        self.where.add_css_class('dim-label')
+        self.where.add_css_class('caption')
         box.append(self.used)
         box.append(self.of)
+        box.append(self.where)
         self.bar = UsageBar()
         self.bar.set_margin_top(6)
         box.append(self.bar)
@@ -897,22 +1218,30 @@ class Storage(Adw.ApplicationWindow):
         status.append(self.free)
         box.append(status)
 
-        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, margin_top=12)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_top=12)
         self.list.add_css_class('boxed-list')
         self.rows = {}
         for cid, name, icon, _ in CATEGORIES:
             row = CategoryRow(cid, name, icon)
             self.rows[cid] = row
             self.list.append(row)
-        self.list.connect('row-activated', lambda lb, row: self.open_category(row.cid))
+        self.list.connect('row-activated', lambda lb, row: self.open(row.cid))
         box.append(self.list)
-        more = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, margin_top=12)
+        more = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_top=12)
         more.add_css_class('boxed-list')
-        self.comp_row = Adw.ActionRow(title='Compression', activatable=True, visible=False)
-        self.comp_row.add_prefix(Gtk.Image(icon_name='package-x-generic-symbolic'))
-        self.comp_row.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
-        self.comp_row.connect('activated', lambda r: self.nav.push(CompressionPage(self)))
-        more.append(self.comp_row)
+
+        def extra(title, icon, activated, subtitle=None):
+            row = Adw.ActionRow(title=title, subtitle=subtitle or '', activatable=True, visible=False)
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            row.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
+            row.connect('activated', activated)
+            more.append(row)
+            return row
+        self.folders_row = extra('Folders', 'folder-symbolic', lambda r: self.open('folders'),
+                                 'The drive’s top folders by size')
+        self.comp_row = extra('Compression', 'package-x-generic-symbolic', lambda r: self.open('compression'))
+        self.measure_row = extra('Measure Space on Disk', 'dialog-password-symbolic', lambda r: self.measure(),
+                                 'What btrfs compression saves; needs an administrator')
         self.more = more
         box.append(more)
         self.note = Gtk.Label(wrap=True, xalign=0, margin_top=12)
@@ -923,14 +1252,111 @@ class Storage(Adw.ApplicationWindow):
         view = Adw.ToolbarView(content=Gtk.ScrolledWindow(
             child=Adw.Clamp(child=box, maximum_size=600), hscrollbar_policy=Gtk.PolicyType.NEVER))
         view.add_top_bar(header)
-        self.nav.add(Adw.NavigationPage(child=view, title='Storage', tag='main'))
+        self.split.set_sidebar(Adw.NavigationPage(child=view, title='Storage', tag='main'))
+        self._show_placeholder()
+        self.split.connect('notify::collapsed', lambda *a: self._collapsed())
 
         # a result per unit: redraw at most four times a second meanwhile
         self.update_id = 0
-        self.scan.connect('update', lambda s: self._queue_update())
-        self.scan.connect('done', lambda s: self.update())
+        self.reload_volumes()
         self.packages.load(self.update)
-        self.scan.probe_root(self.start)	# then scan, as root when allowed
+        self._collapsed()
+
+        def allowed(ok):	# then scan, as root when polkit lets this session
+            self.root_ok = ok
+            self.start()
+        root_allowed(allowed)
+
+    # the volumes
+
+    @property
+    def scan(self):
+        scan = self.scans.get(self.vol.id)
+        if not scan:
+            scan = self.scans[self.vol.id] = Scan(self.vol)
+            self.models[self.vol.id] = Model(scan, self.packages)
+            scan.connect('update', lambda s: s is self.scan and self._queue_update())
+            scan.connect('done', lambda s: s is self.scan and self.update())
+        return scan
+
+    @property
+    def model(self):
+        _ = self.scan		# makes both
+        return self.models[self.vol.id]
+
+    def reload_volumes(self):
+        """the mounts as they are now; the volume shown stays if it is
+        still there"""
+        self.vols, self.owner = layout()
+        set_layout(self.owner)
+        shown = self.vol.id if self.vol else 'system'
+        self.vol = next((v for v in self.vols if v.id == shown), self.vols[0])
+        tabs = [(v.id, volume_name(v)) for v in self.vols]
+        if tabs != self.tabs_ids:
+            self.tabs_ids = []		# no switching while they are rebuilt
+            self.tabs.remove_all()
+            for v in self.vols:
+                self.tabs.add(Adw.Toggle(name=v.id, label=volume_name(v), tooltip=v.root))
+            self.tabs.set_active_name(self.vol.id)
+            self.tabs_ids = tabs
+            self.tabs.set_visible(len(tabs) > 1)
+        return self.vol.id == shown
+
+    def _tab(self, *a):
+        vid = self.tabs.get_active_name()
+        if self.tabs_ids and vid and vid != self.vol.id:
+            self.show_volume(vid)
+
+    def show_volume(self, vid):
+        self.vol = next((v for v in self.vols if v.id == vid), self.vols[0])
+        self._show_placeholder()
+        self.split.set_show_content(False)
+        scan = self.scan
+        if not scan.running and (not scan.finished or (self.root_ok and self.vol.btrfs and not scan.root)):
+            self.start()
+        else:
+            self.update()
+
+    def categories(self):
+        """the categories of the volume shown"""
+        return [c for c in CATEGORIES if self.vol.system or c[0] in DRIVE_CATEGORIES]
+
+    # the second pane
+
+    def _show_placeholder(self):
+        self.current = None
+        self.placeholder = Adw.StatusPage(icon_name='drive-harddisk-symbolic', title='Storage')
+        view = Adw.ToolbarView(content=self.placeholder)
+        view.add_top_bar(Adw.HeaderBar(show_title=False))
+        self.split.set_content(Adw.NavigationPage(child=view, title='Storage'))
+        self._mark()
+
+    def open(self, what, show=True):
+        if not self.scan.cats:
+            return
+        pages = {'compression': CompressionPage, 'folders': FoldersPage}
+        self.current = what
+        self.split.set_content(pages[what](self) if what in pages else CategoryPage(self, what))
+        if show:
+            self.split.set_show_content(True)
+        self._mark()
+
+    def _mark(self):
+        """select the row of what the second pane shows, where both are seen"""
+        for lb in (self.list, self.more):
+            lb.unselect_all()
+        row = self.rows.get(self.current) or {'compression': self.comp_row,
+                                              'folders': self.folders_row}.get(self.current)
+        if row and not self.split.get_collapsed():
+            row.get_parent().select_row(row)
+
+    def _collapsed(self):
+        mode = Gtk.SelectionMode.NONE if self.split.get_collapsed() else Gtk.SelectionMode.SINGLE
+        for lb in (self.list, self.more):
+            lb.set_selection_mode(mode)
+        self._mark()
+        if self.vol:
+            self.update()	# a wide window opens a category by itself
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text))
@@ -945,68 +1371,96 @@ class Storage(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def start(self):
-        if self.scan.running or self.scan.root is None:
+        """walk the volume shown"""
+        if self.scan.running:
+            return
+        if not self.reload_volumes():	# it is gone: the system's
+            self.show_volume(self.vol.id)
             return
         self.refresh.set_sensitive(False)
-        self.scan.start()
+        self.scan.start(self.vol, self.owner, self.root_ok and self.vol.btrfs)
         self.update()
 
+    def measure(self):
+        """ask polkit for the root workers, then walk again with them"""
+        def asked(ok, why):
+            if not ok:
+                if why != 'dismissed':
+                    self.toast('Not authorised. Without a polkit authentication agent in the session '
+                               'nothing can ask for the password.')
+                return
+            self.root_ok = True
+            if self.scan.running:
+                self.update()
+            else:
+                self.start()
+        root_ask(asked)
+
     def update(self):
-        st = os.statvfs('/')
-        total = st.f_blocks * st.f_frsize
-        free = st.f_bavail * st.f_frsize
-        used = total - st.f_bfree * st.f_frsize
+        vol, scan, m = self.vol, self.scan, self.model
+        total, used, free = vol.usage()
         self.used.set_label(human(used))
         self.of.set_label(f'used of {human(total)}')
         self.free.set_label(f'{human(free)} free')
-        cats = self.model.compute() if self.packages.ready else dict(self.scan.cats)
-        if not self.packages.ready:
+        self.where.set_visible(not vol.system)
+        if not vol.system:
+            self.where.set_label(' · '.join(mount.point for mount in vol.mounts) + f' · {vol.mounts[0].fstype}')
+        shown = [c[0] for c in self.categories()]
+        ready = self.packages.ready or not vol.system
+        cats = m.compute() if ready else dict(scan.cats)
+        if not ready:
             cats.pop('apps', None)
-        counted = sum(cats.get(c[0], 0) for c in CATEGORIES) or 1
-        for cid, _, _, _ in CATEGORIES:
-            v = cats.get(cid, 0)
-            if cid == 'apps' and not self.packages.ready:
-                continue
-            self.rows[cid].set_size(v, v / counted)
-        m = self.model
-        known = self.packages.ready and bool(m.logical)
-        for cid, _, _, _ in CATEGORIES:
+        counted = sum(cats.get(c, 0) for c in shown) or 1
+        for cid, row in self.rows.items():
+            row.set_visible(cid in shown)
+            if cid in shown and (cid != 'apps' or ready):
+                v = cats.get(cid, 0)
+                row.set_size(v, v / counted)
+        known = ready and bool(m.logical)
+        for cid in shown:
             self.rows[cid].set_disk(m.disk.get(cid, 0), m.logical.get(cid, 0) if known else 0)
         disk, logical = sum(m.disk.values()), sum(m.logical.values())
+        running = scan.running
+        self.folders_row.set_visible(not vol.system and bool(scan.cats))
         self.comp_row.set_visible(known)
-        self.more.set_visible(known)
+        self.measure_row.set_visible(self.can_root and vol.btrfs and not running
+                                     and not (self.root_ok and scan.root))
+        self.more.set_visible(any(r.get_visible() for r in (self.folders_row, self.comp_row, self.measure_row)))
         if known:
             self.comp_row.set_subtitle(f'{human(logical)} of files in {human(disk)} on disk '
                                        f'({disk / logical * 100:.0f} %), {human(logical - disk)} saved')
         # the used space is what the files take on disk, when measured
         shares = m.disk if known else cats
         self.bar.set_parts(used / total if total else 0,
-                           [(color, shares.get(cid, 0)) for cid, _, _, color in CATEGORIES])
-        running = self.scan.running
+                           [(color, shares.get(cid, 0)) for cid, _, _, color in self.categories()])
         self.spinner.set_visible(running)
         self.refresh.set_sensitive(not running)
-        self.status.set_label(f'Calculating… {self.scan.progress * 100:.0f} %' if running else '')
+        self.status.set_label(f'Calculating… {scan.progress * 100:.0f} %' if running else '')
+        self.placeholder.set_description('Calculating…' if running or not scan.finished
+                                         else 'Nothing found on this volume' if not scan.cats else '')
         note = []
         if known:
             note.append('Sizes are the files’ sizes before compression; Compression shows what '
                         'they take on disk.')
-        elif counted > used * 1.05:
-            note.append(f'Sizes are the files’ sizes ({human(counted)} in all); btrfs compression stores '
-                        f'them in less space, so they add up to more than the {human(used)} used.')
-        if not running and self.scan.unreadable:
-            n = len(self.scan.unreadable)
+        elif vol.btrfs and counted > used * 1.05 and not running:
+            note.append(f'Sizes are the files’ sizes ({human(counted)} in all); btrfs stores them in less '
+                        f'space (compression, data shared between copies), so they add up to more than '
+                        f'the {human(used)} used.')
+        if not running and scan.unreadable:
+            n = len(scan.unreadable)
             note.append(f'{n} folder{"s" if n > 1 else ""} this account cannot read (other users, the '
                         'administrator’s) are not counted.')
+        if not running and scan.snapshots:
+            note.append('Snapshots are not counted: ' + ', '.join(sorted(set(scan.snapshots))[:5]) + '.')
         self.note.set_label('\n\n'.join(note))
         self.note.set_visible(bool(note))
-        page = self.nav.get_visible_page()
-        if not running and isinstance(page, CategoryPage):
-            page.fill()
-
-    def open_category(self, cid):
-        if not self.scan.cats:
-            return
-        self.nav.push(CategoryPage(self, cid))
+        page = self.split.get_content()
+        if not running and scan.finished:
+            if isinstance(page, Page):
+                page.fill()
+            elif self.current is None and not self.split.get_collapsed() and scan.cats and ready:
+                # side by side: the largest category beside the list
+                self.open(max(shown, key=lambda c: cats.get(c, 0)), show=False)
 
     def clear(self, folders, title):
         folders = [f for f in folders if clearable(f)]
@@ -1019,55 +1473,42 @@ class Storage(Adw.ApplicationWindow):
         dialog.add_response('cancel', 'Cancel')
         dialog.add_response('clear', 'Clear')
         dialog.set_response_appearance('clear', Adw.ResponseAppearance.DESTRUCTIVE)
-
-        def response(d, r):
-            if r != 'clear':
-                return
-            left, freed = [len(folders)], [0]
-
-            def one(n):
-                freed[0] += n
-                left[0] -= 1
-                if not left[0]:
-                    self.toast(f'{human(freed[0])} freed')
-                    self.start()
-            for f in folders:
-                clear_folder(f, one)
-        dialog.connect('response', response)
+        dialog.connect('response', lambda d, r: r == 'clear' and self._delete(folders))
         dialog.present(self)
 
+    def _delete(self, folders):
+        """empty the folders, then say what that freed and walk again"""
+        left, freed = [len(folders)], [0]
+
+        def one(n):
+            freed[0] += n
+            left[0] -= 1
+            if not left[0]:
+                self.toast(f'{human(freed[0])} freed')
+                self.start()
+        for f in folders:
+            clear_folder(f, one)
+
     def empty_trash(self):
+        folders = trash_folders(self.vol)
+        if not folders:
+            return
         dialog = Adw.AlertDialog(heading='Empty the trash?',
                                  body='Everything in the trash is deleted for good.')
         dialog.add_response('cancel', 'Cancel')
         dialog.add_response('empty', 'Empty Trash')
         dialog.set_response_appearance('empty', Adw.ResponseAppearance.DESTRUCTIVE)
-
-        def response(d, r):
-            if r != 'empty':
-                return
-            trash = os.path.join(HOME, '.local', 'share', 'Trash')
-            subs = [os.path.join(trash, s) for s in ('files', 'info', 'expunged')]
-            subs = [f for f in subs if os.path.isdir(f)]
-            left, freed = [len(subs)], [0]
-
-            def one(n):
-                freed[0] += n
-                left[0] -= 1
-                if not left[0]:
-                    self.toast(f'{human(freed[0])} freed')
-                    self.start()
-            for f in subs:
-                clear_folder(f, one)
-        dialog.connect('response', response)
+        dialog.connect('response', lambda d, r: r == 'empty' and self._delete(folders))
         dialog.present(self)
 
 
-class CategoryPage(Adw.NavigationPage):
-    def __init__(self, win, cid):
-        name = next(c[1] for c in CATEGORIES if c[0] == cid)
-        super().__init__(title=name)
-        self.win, self.cid = win, cid
+class Page(Adw.NavigationPage):
+    """a page of the second pane: a list of groups, built again by fill()
+    when a scan ends"""
+
+    def __init__(self, win, title):
+        super().__init__(title=title)
+        self.win = win
         self.view = Adw.ToolbarView()
         self.view.add_top_bar(Adw.HeaderBar())
         self.set_child(self.view)
@@ -1075,6 +1516,24 @@ class CategoryPage(Adw.NavigationPage):
 
     def fill(self):
         page = Adw.PreferencesPage()
+        self.build(page)
+        self.view.set_content(page)
+
+    def _group(self, page, title=None, description=None):
+        g = Adw.PreferencesGroup(title=title or '', description=description or '')
+        page.add(g)
+        return g
+
+    def _open(self, path):
+        Gtk.FileLauncher(file=Gio.File.new_for_path(path)).launch(self.win, None, None)
+
+
+class CategoryPage(Page):
+    def __init__(self, win, cid):
+        self.cid = cid
+        super().__init__(win, next(c[1] for c in CATEGORIES if c[0] == cid))
+
+    def build(self, page):
         m = self.win.model
         if m.logical.get(self.cid):
             g = self._group(page)
@@ -1083,17 +1542,11 @@ class CategoryPage(Adw.NavigationPage):
         pages = {'apps': self._apps, 'games': self._games, 'cache': self._cache, 'trash': self._trash_page,
                  'system': self._system}
         pages.get(self.cid, self._typed)(page)
-        self.view.set_content(page)
 
     def _disk(self, group):
         """a group's size on disk, as a subtitle (root scans)"""
         scan = self.win.scan
         return on_disk(scan.disk.get(self.cid, {}).get(group, 0), scan.logical.get(self.cid, {}).get(group, 0))
-
-    def _group(self, page, title=None, description=None):
-        g = Adw.PreferencesGroup(title=title or '', description=description or '')
-        page.add(g)
-        return g
 
     def _typed(self, page):
         scan = self.win.scan
@@ -1126,9 +1579,6 @@ class CategoryPage(Adw.NavigationPage):
             more.insert_action_group('file', actions)
             row.add_suffix(more)
             g.add(row)
-
-    def _open(self, path):
-        Gtk.FileLauncher(file=Gio.File.new_for_path(path)).launch(self.win, None, None)
 
     def _folder(self, path, row, group):
         Gtk.FileLauncher(file=Gio.File.new_for_path(path)).open_containing_folder(self.win, None, None)
@@ -1186,32 +1636,42 @@ class CategoryPage(Adw.NavigationPage):
         dialog.present(self.win)
 
     def _games(self, page):
-        names, dirs = steam_games()
-
-        def game(g):
-            kind, _, name = g.partition('/')
+        """a game: its folder in a library's steamapps/common and its Proton
+        prefix in compatdata, under the name of the library's manifest"""
+        scan = self.win.scan
+        libraries = {}
+        games = collections.Counter()
+        disk, logical = collections.Counter(), collections.Counter()
+        folders = {}
+        for g, v in scan.groups.get('games', {}).items():
+            steamapps, kind, name = os.path.dirname(os.path.dirname(g)), os.path.basename(os.path.dirname(g)), \
+                os.path.basename(g)
+            if steamapps not in libraries:
+                libraries[steamapps] = steam_names(steamapps)
+            names, dirs = libraries[steamapps]
             if kind == 'compatdata':
                 name = dirs.get(name, f'Proton prefix {name}')
-            return names.get(name, name)
-        games = collections.Counter()
-        for g, v in self.win.scan.groups.get('games', {}).items():
-            games[game(g)] += v
-        group = self._group(page, description='Steam library: the games and their Proton prefixes')
-        steamapps = os.path.join(HOME, '.local', 'share', 'Steam', 'steamapps', 'common')
-        inv = {v: k for k, v in names.items()}
-        disk, logical = collections.Counter(), collections.Counter()
-        for g, v in self.win.scan.disk.get('games', {}).items():
-            disk[game(g)] += v
-            logical[game(g)] += self.win.scan.logical['games'][g]
-        for name, v in games.most_common():
-            row = size_row(name, on_disk(disk[name], logical[name]), v, activatable=True)
-            row.connect('activated', lambda r, d=inv.get(name, name): self._open(os.path.join(steamapps, d)))
+            title = names.get(name, name)
+            games[title] += v
+            disk[title] += scan.disk.get('games', {}).get(g, 0)
+            logical[title] += scan.logical.get('games', {}).get(g, 0)
+            if kind == 'common' or title not in folders:
+                folders[title] = g
+        where = ', '.join(tilde(os.path.dirname(s)) for s in sorted(libraries))
+        group = self._group(page, description='Steam library: the games and their Proton prefixes'
+                            + (f' ({where})' if where else ''))
+        for title, v in games.most_common():
+            row = size_row(title, on_disk(disk[title], logical[title]), v, activatable=True)
+            row.connect('activated', lambda r, f=folders[title]: self._open(f))
             group.add(row)
 
     def _cache(self, page):
         groups = self.win.scan.groups.get('cache', {})
-        user = self._group(page, 'Apps’ cache', 'Cleared caches are rebuilt by the apps when needed')
-        system = self._group(page, 'System cache', 'Cleared by the administrator (pacman -Sc for packages)')
+        if self.win.vol.system:
+            user = self._group(page, 'Apps’ cache', 'Cleared caches are rebuilt by the apps when needed')
+            system = self._group(page, 'System cache', 'Cleared by the administrator (pacman -Sc for packages)')
+        else:
+            user = system = self._group(page, description='Steam’s shader and download caches on this drive')
         for folder, v in sorted(groups.items(), key=lambda kv: -kv[1]):
             if v < 1_000_000:
                 continue
@@ -1219,6 +1679,8 @@ class CategoryPage(Adw.NavigationPage):
                 name = 'Steam (shaders, downloads)'
             elif folder.startswith((os.path.join(HOME, '.cache') + '/', '/var/')):
                 name = os.path.basename(folder)
+            elif not self.win.vol.system:
+                name = 'Steam ' + os.path.basename(folder)
             else:	# a cache folder inside an app's data: the app's name
                 name = cache_owner(folder)
             where = tilde(folder) if folder != 'Steam' else None
@@ -1257,39 +1719,68 @@ class CategoryPage(Adw.NavigationPage):
             g.add(size_row(n, None, v))
 
 
-class CompressionPage(Adw.NavigationPage):
+class FoldersPage(Page):
+    """a drive's top folders with everything in them, whatever the category"""
+
+    def __init__(self, win):
+        super().__init__(win, 'Folders')
+
+    def build(self, page):
+        scan, vol = self.win.scan, self.win.vol
+        roots = [m.point for m in vol.mounts]
+
+        def top(group, cat):
+            """the top folder a group lies in"""
+            if cat == 'trash':
+                return 'Trash'
+            for r in roots:
+                if under(group, r) and group != r:
+                    return os.path.join(r, group[len(r):].strip('/').split('/')[0])
+            return group
+        size, disk, logical = collections.Counter(), collections.Counter(), collections.Counter()
+        for sums, source in ((size, scan.groups), (disk, scan.disk), (logical, scan.logical)):
+            for cat, groups in source.items():
+                for g, v in groups.items():
+                    sums[top(g, cat)] += v
+        g = self._group(page, description=f'Everything in the top folders of {", ".join(roots)}')
+        for folder, v in size.most_common(60):
+            if v < 100_000:
+                break
+            name = ('Files at the top' if folder in roots
+                    else folder if folder == 'Trash' else os.path.basename(folder))
+            row = size_row(name, on_disk(disk[folder], logical[folder]), v, activatable=folder != 'Trash')
+            if folder != 'Trash':
+                row.connect('activated', lambda r, f=folder: self._open(f))
+            g.add(row)
+
+
+class CompressionPage(Page):
     """what btrfs compression saves: in all, by category, by method"""
 
     def __init__(self, win):
-        super().__init__(title='Compression')
-        view = Adw.ToolbarView()
-        view.add_top_bar(Adw.HeaderBar())
-        page = Adw.PreferencesPage()
-        m, scan = win.model, win.scan
+        super().__init__(win, 'Compression')
+
+    def build(self, page):
+        m, scan = self.win.model, self.win.scan
         disk, logical = sum(m.disk.values()), sum(m.logical.values())
-        opt = root_compression()
-        g = Adw.PreferencesGroup(title='File system', description=(
+        opt = self.win.vol.compression
+        g = self._group(page, 'File system', (
             f'btrfs compresses new files when they are written (compress={opt}); what does not '
-            'compress is stored as it is' if opt else 'btrfs, compressed as the files were written'))
+            'compress is stored as it is' if opt else
+            'btrfs, mounted without compression: only files written with it, or marked for it, are compressed'))
         g.add(size_row('Files', 'Their size before compression', logical))
         g.add(size_row('On disk', f'{disk / logical * 100:.0f} % of their size' if logical else None, disk))
         g.add(size_row('Saved', None, logical - disk))
-        page.add(g)
-        g = Adw.PreferencesGroup(title='By category')
+        g = self._group(page, 'By category')
         for cid, name, icon, _ in CATEGORIES:
             d, l = m.disk.get(cid, 0), m.logical.get(cid, 0)
-            if not l:
-                continue
-            g.add(self._share_row(name, d, l, icon, cid))
-        page.add(g)
-        g = Adw.PreferencesGroup(title='By method', description='None: written uncompressed, as btrfs found '
-                                 'the data did not compress (media, archives) or before compression was on')
+            if l:
+                g.add(self._share_row(name, d, l, icon, cid))
+        g = self._group(page, 'By method', 'None: written uncompressed, as btrfs found the data did not '
+                        'compress (media, archives) or before compression was on')
         for comp, (d, l) in sorted(scan.algo.items(), key=lambda kv: -kv[1][1]):
             if l:
                 g.add(self._share_row(COMPRESSION.get(comp, str(comp)), d, l))
-        page.add(g)
-        view.set_content(page)
-        self.set_child(view)
 
     @staticmethod
     def _share_row(title, disk, logical, icon=None, cid=None):
@@ -1310,9 +1801,12 @@ class CompressionPage(Adw.NavigationPage):
 class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
-        about = Gio.SimpleAction(name='about')
-        about.connect('activate', self._about)
-        self.add_action(about)
+        for name, cb in (('about', self._about), ('quit', lambda *a: self.quit())):
+            action = Gio.SimpleAction(name=name)
+            action.connect('activate', cb)
+            self.add_action(action)
+        self.set_accels_for_action('app.quit', ['<Control>q'])
+        self.set_accels_for_action('win.refresh', ['<Control>r', 'F5'])
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -1327,8 +1821,11 @@ class App(Adw.Application):
 
     def _about(self, *a):
         Adw.AboutDialog(application_name='Storage', application_icon=APP_ID, version=VERSION,
-                        developer_name='arch-port', license_type=Gtk.License.MIT_X11,
-                        comments='What fills the phone’s storage').present(self.get_active_window())
+                        developer_name='DrShadow34', license_type=Gtk.License.MIT_X11,
+                        website='https://github.com/DrShadow34/cezanne-linux-port',
+                        comments='What fills the storage: apps, games, pictures, videos, cache, on '
+                                 'every drive, with what btrfs compression saves'
+                        ).present(self.get_active_window())
 
 
 if __name__ == '__main__':

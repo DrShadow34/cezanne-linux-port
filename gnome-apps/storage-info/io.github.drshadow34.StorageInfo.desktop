@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Storage
+GenericName=Disk Usage
+Comment=What fills the storage: apps, games, pictures, videos, cache, on every drive
+Exec=storage-info
+Icon=io.github.drshadow34.StorageInfo
+Terminal=false
+Type=Application
+Categories=GTK;GNOME;System;Filesystem;
+Keywords=disk;space;usage;cache;trash;free;btrfs;compression;drive;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

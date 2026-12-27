@@ -39,7 +39,7 @@ neard               own      software-patches/neard
 cezanne-nfc         own      gnome-apps/cezanne-nfc
 cezanne-remote      own      gnome-apps/cezanne-remote
 cezanne-gallery     own      gnome-apps/cezanne-gallery
-cezanne-storage     own      gnome-apps/cezanne-storage
+storage-info        own      gnome-apps/storage-info
 umtp-responder      own      software-patches/umtp-responder
 gnome-shell-extension-caffeine own      software-patches/gnome-shell-extension-caffeine
 cezanne-usb         own      gnome-apps/cezanne-usb
